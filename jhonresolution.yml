@@ -1,0 +1,199 @@
+name: Build Jhon Resolution experimental
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Build Jhon Resolution from pinned upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid
+          git clone --depth 1 --branch 1.3.0_trollstore https://github.com/Halo-Michael/Resolution-Setter-app.git upstream
+          cd upstream
+          # Verify the release base before changing the UI.
+          test "$(git rev-parse --short=7 HEAD)" = 340732d
+          cat > resolutionsetter/ViewController.m <<'OBJC'
+          #import "ViewController.h"
+          #import <sys/stat.h>
+          #import <unistd.h>
+          #import <errno.h>
+          #import <sys/sysctl.h>
+          #import <string.h>
+
+          static NSString * const PrefPath = @"/private/var/mobile/Library/Preferences/com.apple.iokit.IOMobileGraphicsFamily.plist";
+          static NSString * const TempDir = @"/private/var/tmp/com.jhon.resolution";
+          static NSString * const TempFile = @"/private/var/tmp/com.jhon.resolution/com.apple.iokit.IOMobileGraphicsFamily.plist";
+          static NSString * const LinkTarget = @"../../../tmp/com.jhon.resolution/com.apple.iokit.IOMobileGraphicsFamily.plist";
+
+          @interface ViewController ()
+          @end
+          @implementation ViewController
+
+          - (void)message:(NSString *)title detail:(NSString *)detail {
+              UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:detail preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+
+          // 0 = absent, 1 = our own symlink, -1 = another existing file or error.
+          - (NSInteger)preferenceState {
+              struct stat st;
+              const char *p = PrefPath.fileSystemRepresentation;
+              if (lstat(p, &st) != 0) return errno == ENOENT ? 0 : -1;
+              if (!S_ISLNK(st.st_mode)) return -1;
+              char buf[4096];
+              ssize_t n = readlink(p, buf, sizeof(buf)-1);
+              if (n < 0) return -1;
+              buf[n] = 0;
+              return strcmp(buf, LinkTarget.UTF8String) == 0 ? 1 : -1;
+          }
+
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+              self.Height.text = @"1792";
+              self.Width.text = @"828";
+              if ([self preferenceState] == 1) {
+                  NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:TempFile];
+                  if (d[@"canvas_height"] && d[@"canvas_width"]) {
+                      self.Height.text = [d[@"canvas_height"] stringValue];
+                      self.Width.text = [d[@"canvas_width"] stringValue];
+                  }
+              }
+              self.Set.configuration = [UIButtonConfiguration filledButtonConfiguration];
+              UIButtonConfiguration *apply = self.Set.configuration;
+              apply.title = @"Aplicar resolução";
+              self.Set.configuration = apply;
+              UIStackView *stack = [UIStackView new];
+              stack.axis = UILayoutConstraintAxisVertical;
+              stack.spacing = 9;
+              stack.translatesAutoresizingMaskIntoConstraints = NO;
+              NSArray *titles = @[@"iPhone 6s • 750 × 1334", @"iPhone 8 Plus • 1080 × 1920", @"16:9 no XR • 828 × 1472", @"Restaurar padrão do XR"];
+              for (NSInteger i=0; i<titles.count; i++) {
+                  UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+                  UIButtonConfiguration *c = [UIButtonConfiguration tintedButtonConfiguration];
+                  c.title = titles[i];
+                  b.configuration = c;
+                  b.tag = i;
+                  [b addTarget:self action:@selector(profile:) forControlEvents:UIControlEventTouchUpInside];
+                  [stack addArrangedSubview:b];
+              }
+              UILabel *note = [UILabel new];
+              note.text = @"Edite altura e largura para personalizar. Experimental: a tela pode ficar inutilizável. Faça backup. Não há reversão automática garantida.";
+              note.numberOfLines = 0;
+              note.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+              note.textColor = UIColor.secondaryLabelColor;
+              [stack addArrangedSubview:note];
+              [self.view addSubview:stack];
+              [NSLayoutConstraint activateConstraints:@[
+                  [stack.topAnchor constraintEqualToAnchor:self.Set.bottomAnchor constant:20],
+                  [stack.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:18],
+                  [stack.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-18]
+              ]];
+          }
+
+          - (void)profile:(UIButton *)sender {
+              [self.view endEditing:YES];
+              if (sender.tag == 3) { [self restorePrompt]; return; }
+              NSArray *widths = @[@750,@1080,@828];
+              NSArray *heights = @[@1334,@1920,@1472];
+              self.Width.text = [widths[sender.tag] stringValue];
+              self.Height.text = [heights[sender.tag] stringValue];
+          }
+
+          - (BOOL)checkDevice {
+              size_t n=0;
+              if (sysctlbyname("hw.machine", NULL, &n, NULL, 0) != 0 || n == 0 || n > 128) return NO;
+              char model[128] = {0};
+              if (sysctlbyname("hw.machine", model, &n, NULL, 0) != 0) return NO;
+              NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+              return strcmp(model,"iPhone11,8") == 0 && v.majorVersion == 16 && v.minorVersion == 3 && v.patchVersion == 1;
+          }
+
+          - (IBAction)Set:(id)sender {
+              [self.view endEditing:YES];
+              if (![self checkDevice]) { [self message:@"Dispositivo não validado" detail:@"Este teste foi limitado ao iPhone XR com iOS 16.3.1."]; return; }
+              if (!vaildNumber(self.Width.text) || !vaildNumber(self.Height.text)) { [self message:@"Valores inválidos" detail:@"Use números inteiros positivos."]; return; }
+              NSInteger w = self.Width.text.integerValue, h = self.Height.text.integerValue;
+              double ratio = (double)h/(double)w;
+              if (w < 750 || w > 1080 || h < 1334 || h > 1920 || ratio < 1.70 || ratio > 2.20) { [self message:@"Fora dos limites" detail:@"Nesta versão: largura 750–1080, altura 1334–1920 e proporção entre 1,70 e 2,20."]; return; }
+              if ([self preferenceState] < 0) { [self message:@"Configuração existente" detail:@"Restaure a resolução pelo aplicativo que a modificou antes. Não substituiremos arquivos de outros apps."]; return; }
+              UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Alterar resolução do sistema?" message:[NSString stringWithFormat:@"%ld × %ld. A interface será reiniciada. Pode ficar inutilizável e a recuperação automática não é garantida.",(long)w,(long)h] preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Aplicar" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action){ [self applyWidth:w height:h]; }]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+
+          - (void)applyWidth:(NSInteger)w height:(NSInteger)h {
+              NSInteger state = [self preferenceState];
+              if (state < 0) { [self message:@"Cancelado" detail:@"Há uma configuração externa."]; return; }
+              NSFileManager *fm = NSFileManager.defaultManager;
+              NSError *error = nil;
+              struct stat st;
+              if (lstat(TempDir.fileSystemRepresentation,&st)==0 && !S_ISDIR(st.st_mode)) { [self message:@"Cancelado" detail:@"Diretório temporário inválido."]; return; }
+              if (lstat(TempDir.fileSystemRepresentation,&st)!=0 && ![fm createDirectoryAtPath:TempDir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0755} error:&error]) { [self message:@"Erro" detail:error.localizedDescription]; return; }
+              if (lstat(TempFile.fileSystemRepresentation,&st)==0 && !S_ISREG(st.st_mode)) { [self message:@"Cancelado" detail:@"Arquivo temporário inválido."]; return; }
+              NSDictionary *prefs = @{@"canvas_width":@(w), @"canvas_height":@(h)};
+              NSData *data = [NSPropertyListSerialization dataWithPropertyList:prefs format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+              if (!data || ![data writeToFile:TempFile options:NSDataWritingAtomic error:&error]) { [self message:@"Não foi possível gravar" detail:error.localizedDescription ?: @"Falha de escrita."]; return; }
+              chmod(TempFile.fileSystemRepresentation,0644);
+              if (state == 0 && symlink(LinkTarget.UTF8String,PrefPath.fileSystemRepresentation)!=0) { [self message:@"Sem acesso à configuração" detail:@"Não foi possível criar a preferência de resolução."]; return; }
+              if ([self preferenceState] != 1) { [self message:@"Falha" detail:@"A preferência não pôde ser verificada."]; return; }
+              [self reloadDisplay];
+          }
+
+          - (void)restorePrompt {
+              if (![self checkDevice]) { [self message:@"Dispositivo não validado" detail:@"Este teste foi limitado ao iPhone XR com iOS 16.3.1."]; return; }
+              NSInteger state = [self preferenceState];
+              if (state != 1) { [self message:@"Restaurar" detail:state == 0 ? @"Nenhuma preferência criada por este app." : @"Existe uma configuração de outro aplicativo; restaure por ele."]; return; }
+              UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restaurar padrão?" message:@"Remove apenas a configuração criada pelo Jhon Resolution e reinicia a interface." preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Restaurar" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+                  if ([self preferenceState] != 1 || unlink(PrefPath.fileSystemRepresentation)!=0) { [self message:@"Falha" detail:@"Não foi possível remover a configuração própria."]; return; }
+                  self.Width.text=@"828"; self.Height.text=@"1792";
+                  [self reloadDisplay];
+              }]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+
+          - (void)reloadDisplay {
+              self.Set.enabled = NO;
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                  int first = spawnRoot(commandPath(@"killall"), @[@"-9",@"cfprefsd"], nil,nil);
+                  sleep(1);
+                  int second = first == 0 ? spawnRoot(commandPath(@"killall"), @[@"-9",@"backboardd"], nil,nil) : -1;
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      self.Set.enabled = YES;
+                      [self message:@"Resultado" detail:(first == 0 && second == 0) ? @"Reinício solicitado. Confira a resolução após voltar à tela inicial." : @"A preferência foi alterada, mas o reinício falhou. Use Restaurar antes de tentar novamente."];
+                  });
+              });
+          }
+          @end
+          OBJC
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('resolutionsetter/Base.lproj/Main.storyboard')
+          s=p.read_text().replace('text="Resolution Setter"','text="Jhon Resolution"').replace('text="Height"','text="Altura"').replace('text="Width"','text="Largura"').replace('title="Set"','title="Aplicar"')
+          p.write_text(s)
+          PYCODE
+          xcodebuild -project resolutionsetter.xcodeproj -target resolutionsetter -configuration Release -sdk iphoneos -arch arm64 IPHONEOS_DEPLOYMENT_TARGET=16.0 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' PRODUCT_BUNDLE_IDENTIFIER=com.jhon.resolution INFOPLIST_KEY_CFBundleDisplayName='Jhon Resolution' CONFIGURATION_BUILD_DIR="$PWD/out" build
+          APP="$PWD/out/resolutionsetter.app"
+          test -f "$APP/resolutionsetter"
+          test -f "$APP/bin/killall"
+          ldid -Sresolutionsetter/resolutionsetter.entitlements -Icom.jhon.resolution "$APP/resolutionsetter"
+          mkdir -p "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/jhon-package/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/jhon-package/Payload/"
+          cd "$RUNNER_TEMP/jhon-package"
+          zip -qry "$GITHUB_WORKSPACE/dist/JhonResolution.tipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/dist/JhonResolution.tipa"
+      - name: Upload TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: JhonResolution-experimental
+          path: dist/JhonResolution.tipa
+          if-no-files-found: error
